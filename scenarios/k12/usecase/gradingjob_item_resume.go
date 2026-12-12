@@ -567,7 +567,7 @@ func (o *GradingOrchestrator) assessDurablePhotoItem(
 		gradeReq.ParentTeachingContract += travelReportTargets(firstNonEmpty(gradeReq.SourceProblem, gradeReq.Problem))
 		if diagramLabelsOnly(q) && req.ImageScope != nil && req.ImageScope.SolveInstructionPolicy == k12.RecognitionCurrentSolveInstruction {
 			// 照片中的等长、直角等画法可能只是示意，不能从像素比例推出唯一结论。
-			gradeReq.ParentTeachingContract += "\n本题只有图形和尺寸标注。区分题中给定、可以推出和按示意图约定的条件。若计算依赖没有文字或符号明确标出的形状、等长关系或角度，请在解法开头和快速答案的 conditions 中写明采用的假设，再给有条件的结果和讲法。没有标单位时使用相应的长度、面积或体积单位称谓，不补造具体单位。"
+			gradeReq.ParentTeachingContract += "\n本题只有图形和尺寸标注。区分题中给定、可以推出和按示意图约定的条件。若计算依赖没有文字或符号明确标出的形状、等长关系或角度，请在解法开头和快速答案的 conditions 中写明采用的假设，再给有条件的结果和讲法。没有标单位时使用相应的长度、面积或体积单位称谓，不补造具体单位。小学阶段用等积、拼补或分割解释，若有正方形对角线，可补画另一条对角线观察四个三角形，不用勾股定理或根式。只写核实后的步骤。涉及圆周率时，先列保留 π 的精确式。按题目或用户指定的取值计算，未指定时另列按 π 取 3.14 直接代入的结果，注明取值。未要求保留位数时不要再将该结果四舍五入，验算用相同取值。"
 		}
 	}
 	if finalAnswerOnly {

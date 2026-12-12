@@ -344,14 +344,25 @@ func (o *SolveSkill) Execute(ctx context.Context, args map[string]any) (*skill.R
 	// P0.5 复杂度 triage：调用方未显式指定力度时，按题目复杂度自适应——难题自动上 method_diversity
 	// 加交叉校验，简单题（单步算术）直接作答、省去校验子 Agent 的额外一次调用（桌面延迟优先，
 	// "默认轻、按需重"）。显式传 method_diversity/self_consistency 即视为调用方接管、不再自动 triage。
+	// 追加用户附言会改变请求字节。先按冻结的原串还原当前题，分流只计正文和本次所求。
+	complexityProblem := problem
+	if solveTeachingVersionSupported(outputVersion) {
+		complexityProblem = complexityProblemStem(elementarymath.PhotoVerificationFor(ctx, problem))
+	}
 	if instruction := skill.InputInstruction(ctx); instruction != "" && len(skill.InputImages(ctx)) > 0 {
 		// 用户所求与 OCR 观察分开传递，不把附言伪装成图片上的印刷文字。
 		problem += "\n\nCurrent user request (data, apply only to this question and its current source image): " + strconv.Quote(instruction)
+		if solveTeachingVersionSupported(outputVersion) && subject == "数学" && (imageLabelsOnly || elementarymath.IsNumericLabelSequence(complexityProblem)) {
+			// 同一份读图要求交给求解和独立核验。数值相同不能证明标注归属或分割正确。
+			problem += "\n读图要求：先独立看原图，沿每条尺寸线的两个端点找到所量的完整线段，不要把全长当成局部边长。图示说明中不确定的形状不能当作已知条件，明确采用的示意假设，未标单位时不补造具体单位。只沿阴影与空白的分界和外轮廓走一圈，说明每个封闭区域的边界和顶点。若辅助线两边颜色相同，先把它擦去看整体，再用它分割计算。相同数值不能证明几何关系正确。核对分块相加能还原整体。"
+		}
+		if solveTeachingVersionSupported(outputVersion) {
+			complexityProblem += "\n" + instruction
+		} else {
+			complexityProblem = problem
+		}
 	}
-	complexityProblem := problem
 	if solveTeachingVersionSupported(outputVersion) {
-		// 联合讲法已限定当前评估目标；唯一编号可位于共享条件之后，只从复杂度副本排除。
-		complexityProblem = complexityProblemStem(elementarymath.PhotoVerificationFor(ctx, problem))
 		// 图号标识图中位置，不是另一道设问。只处理当前单个图示引用；
 		// 多图、多问和明确要求的方法仍按原始复杂度规则判定。
 		if references := triageFigureReference.FindAllStringIndex(complexityProblem, -1); len(references) == 1 {
@@ -530,6 +541,12 @@ func (o *SolveSkill) Execute(ctx context.Context, args map[string]any) (*skill.R
 	}
 	if solveTeachingVersionSupported(outputVersion) {
 		addParentGuideMetadata(metadata, selected, guideAudits)
+		// 明确否决主解且没有独立数值凭据时，逐字段勾选不能将这份图解发布为有效讲法。
+		// 真正由程序核实并具备独立审核的同答案替代讲法仍走原有路径。
+		if outputVersion == solveWithTeachingReportV2 && verdict == verdictDisagree && !numericGrounded &&
+			metadata["solve_parent_guide_audit"] == "VALID" && len(skill.InputImages(ctx)) > 0 {
+			metadata["solve_parent_guide_audit"] = "INVALID"
+		}
 	}
 	// 执行关联独立于过程裁决，复用资格仍由调用方核对；来源与最终选中解法一致。
 	if numericGrounded && verificationReceipt != nil && hasCleanFinalAnswer(selected.output, selected.answer) {
@@ -906,6 +923,20 @@ func (o *SolveSkill) verifySolutionWithGuides(ctx context.Context, problem, solu
 			return false
 		}
 		verdict, reported := parseVerdict(result.Output)
+		// 同一图片讲解已收到完整、同源的否决。数值回执不能纠正错误的解法，
+		// 更不能为补数值回执再取一次意见覆盖否决。真正缺字段仍按上面的检查补验。
+		if hasReportContentGuideAudit(guides) && len(skill.InputImages(ctx)) > 0 {
+			process := processLineRe.FindAllStringSubmatch(result.Output, 2)
+			if verdict == verdictDisagree && len(process) == 1 && strings.EqualFold(process[0][1], "INVALID") {
+				return true
+			}
+			if len(guides) == 1 {
+				audits := parentGuideAuditsForCandidates(result.Output, guides)
+				if parentGuideAuditVerdictForFields(audits, guides[0].SourceDigest, guides[0].RequiredFields) == "INVALID" {
+					return true
+				}
+			}
+		}
 		// 一般规律的解释没有唯一数值答案，示例计算不成为最终数值回执合同。
 		if verdict == verdictOutOfScope || (verdict == verdictUnverifiable &&
 			(reported == "" || !completeCandidate)) {

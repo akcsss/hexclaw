@@ -10,6 +10,7 @@ import (
 
 	"github.com/hexagon-codes/ai-core/llm"
 	"github.com/hexagon-codes/hexclaw/adapter"
+	"github.com/hexagon-codes/hexclaw/internal/elementarymath"
 	"github.com/hexagon-codes/hexclaw/skill"
 )
 
@@ -59,6 +60,122 @@ func TestImageSolveUsesCurrentUserInstructionWithoutChangingSource(t *testing.T)
 	_, _ = solve.Execute(ctx, args)
 	if len(captured) == 0 || !strings.Contains(captured[0].Task, instruction) || args["problem"] != "5\n5" {
 		t.Fatal("the original source and current user goal were lost or conflated")
+	}
+}
+
+func TestImageLabelTeachingChecksGeometryInBothStages(t *testing.T) {
+	ctx := skill.WithInputImages(t.Context(), []skill.InputImage{{ID: "current", MIME: "image/png", Data: "aW1hZ2U="}})
+	ctx = skill.WithInputInstruction(ctx, "求阴影部分面积")
+	for _, tc := range []struct {
+		problem string
+		visual  bool
+	}{{"5\n5", true}, {"边长6厘米的正方形面积是多少？", false}} {
+		var solver, verifier bool
+		raw, _ := jointGuideJSON(t, "核对图中尺寸。\n答案：待检查", "按图分解")
+		solve := NewSolveSkill(func(_ context.Context, spec SubAgentSpec) (SubAgentResult, error) {
+			if strings.Contains(spec.Task, "尺寸线") != tc.visual || strings.Contains(spec.Task, "封闭区域") != tc.visual {
+				t.Fatalf("unexpected geometry instructions for %s, %q", spec.Agent, tc.problem)
+			}
+			if spec.Agent == solverAgentName {
+				solver = true
+				return SubAgentResult{Output: raw}, nil
+			}
+			verifier = spec.Agent == verifierAgentName
+			return SubAgentResult{}, errors.New("controlled verification boundary")
+		}, nil)
+		args := jointGuideArgs()
+		args["problem"], args["subject"] = tc.problem, "数学"
+		_, _ = solve.Execute(ctx, args)
+		if !solver || !verifier || args["problem"] != tc.problem {
+			t.Fatal("both stages must receive the source without replacing the original problem")
+		}
+	}
+}
+
+func TestImageReportRejectionSurvivesMissingNumericReceipt(t *testing.T) {
+	const solution = "把白色看成一个三角形。\n答案：7.125"
+	candidate := guideAuditCandidate{SourceDigest: jointGuideDigest(solution), Solution: solution,
+		RequiredFields: append(append([]string(nil), parentGuideFields[:]...), "report_content")}
+	ctx := skill.WithInputImages(t.Context(), []skill.InputImage{{ID: "current", MIME: "image/png", Data: "aW1hZ2U="}})
+	calls := 0
+	solve := NewSolveSkill(func(_ context.Context, spec SubAgentSpec) (SubAgentResult, error) {
+		calls++
+		audit := jointGuideAudit(solution, "IN_SCOPE")
+		fields := audit["fields"].([]map[string]any)
+		audit["fields"] = append(fields, map[string]any{"field": "report_content", "valid": calls > 1, "reason": "漏掉辅助线另一侧的白色区域"})
+		verdict, process := "DISAGREE", "INVALID"
+		if calls > 1 {
+			verdict, process = "AGREE", "VALID"
+		}
+		output := strings.Replace(jointGuideJudgment(t, verdict, process, audit), "42张", "7.125", 1)
+		return SubAgentResult{Output: output}, nil
+	}, nil)
+	v, _, grounded, _, audits, err := solve.verifySolutionWithGuides(ctx, "5\n5", solution, "7.125", "", []guideAuditCandidate{candidate})
+	if err != nil || calls != 1 || grounded || v != verdictDisagree || parentGuideAuditVerdictForFields(audits, candidate.SourceDigest, candidate.RequiredFields) != "INVALID" {
+		t.Fatalf("a completed rejection changed: calls=%d verdict=%v grounded=%v err=%v", calls, v, grounded, err)
+	}
+}
+
+func TestImageCurrentQuestionUsesSemanticLengthWithSharedMaterial(t *testing.T) {
+	const material = "图形：四分之一圆，内部有正方形或直角三角形，斜边标有“5”，底边标有“5”，阴影部分为外侧弓形/弧形区域。"
+	wire := elementarymath.WithPhotoAnswerRequirements("5\n5"+elementarymath.PhotoMaterialSeparator+material, "4.\n5\n5")
+	for _, tc := range []struct {
+		goal  string
+		force bool
+		want  int
+	}{
+		{"求阴影部分面积", false, 1}, {"求阴影部分面积并证明所用公式", false, 2}, {"求阴影部分面积", true, 2},
+	} {
+		ctx := skill.WithInputImages(t.Context(), []skill.InputImage{{ID: "current", MIME: "image/png", Data: "aW1hZ2U="}})
+		ctx = skill.WithInputInstruction(ctx, tc.goal)
+		calls, observed := 0, true
+		raw, _ := jointGuideJSON(t, "完整解法。\n答案：7.125", "按图分解")
+		solve := NewSolveSkill(func(_ context.Context, spec SubAgentSpec) (SubAgentResult, error) {
+			if spec.Agent == solverAgentName {
+				calls++
+				observed = observed && strings.Contains(spec.Task, material) && strings.Contains(spec.Task, tc.goal) && strings.Contains(spec.Task, "尺寸线的两个端点")
+				return SubAgentResult{Output: raw}, nil
+			}
+			return SubAgentResult{}, errors.New("controlled verification boundary")
+		}, nil)
+		args := jointGuideArgs()
+		delete(args, "self_consistency")
+		if tc.force {
+			args["method_diversity"] = true
+		}
+		args["subject"], args["problem"] = "数学", wire
+		_, _ = solve.Execute(ctx, args)
+		if calls != tc.want || !observed || args["problem"] != wire {
+			t.Errorf("goal=%s force=%v solvers=%d want=%d labels and material preserved=%v", tc.goal, tc.force, calls, tc.want, observed)
+		}
+	}
+}
+
+func TestVisualVerificationRetainsExplicitProcessRejectionAcrossMethods(t *testing.T) {
+	solutions := []string{"一种方法。\n答案：7.125", "另一种方法。\n答案：7.125"}
+	var audits []map[string]any
+	for _, s := range solutions {
+		a := jointGuideAudit(s, "IN_SCOPE")
+		a["fields"] = append(a["fields"].([]map[string]any), map[string]any{"field": "report_content", "valid": true, "reason": "形式齐全"})
+		audits = append(audits, a)
+	}
+	ctx := skill.WithInputImages(t.Context(), []skill.InputImage{{ID: "current", MIME: "image/png", Data: "aW1hZ2U="}})
+	generated, calls := 0, 0
+	solve := NewSolveSkill(func(_ context.Context, spec SubAgentSpec) (SubAgentResult, error) {
+		if spec.Agent == solverAgentName {
+			generated++
+			return SubAgentResult{Output: solutions[generated-1], Generation: &SolveGenerationAttachment{OutputVersion: solveWithTeachingReportV2, ParentGuideJSON: `{"answer":"7.125","report_content":{}}`}}, nil
+		}
+		calls++
+		return SubAgentResult{Output: strings.Replace(jointGuideJudgment(t, "DISAGREE", "INVALID", audits...), "42张", "7.125", 1)}, nil
+	}, nil)
+	res, err := solve.Execute(ctx, map[string]any{"problem": "5\n5", "subject": "数学", "method_diversity": true, "solve_output_version": solveWithTeachingReportV2, "parent_teaching_contract": "完整核对"})
+	if err != nil || res == nil {
+		t.Fatalf("solve: %v", err)
+	}
+	m := res.Metadata
+	if calls != 1 || generated != 2 || m["solve_verdict"] != "disagree" || m["solve_evidence"] == "numeric_exec" || m["solve_parent_guide_audit"] != "INVALID" {
+		t.Fatalf("process rejection lost: generations=%d verify=%d verdict=%s audit=%s evidence=%s", generated, calls, m["solve_verdict"], m["solve_parent_guide_audit"], m["solve_evidence"])
 	}
 }
 
