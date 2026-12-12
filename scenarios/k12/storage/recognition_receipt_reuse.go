@@ -109,6 +109,78 @@ func sameReviewInputsForRecovery(left, right k12.RecognitionLayoutPlanRuntimeV2,
 		a.RecognitionFormat == b.RecognitionFormat && a.PromptDigest == b.PromptDigest && reflect.DeepEqual(a.OrderedTargetIDs, b.OrderedTargetIDs)
 }
 
+// SettledInvalidReviewMember 只证明这一物理响应已经按原授权结算为无效，
+// 未结算、终态歧义或成功读数均不能由此产生新的调用。
+func (s *Store) SettledInvalidReviewMember(ctx context.Context, runtime k12.RecognitionLayoutPlanRuntimeV2, source k12.ModelPhysicalInvocation) (bool, error) {
+	if len(runtime.ReviewBatches) != 1 || source.Status != k12.ModelInvocationSucceeded ||
+		source.AgentName != runtime.Header.AgentName || source.JobID != runtime.Header.JobID ||
+		source.ParentInvocationID != runtime.Header.ParentInvocationID {
+		return false, nil
+	}
+	batch := runtime.ReviewBatches[0]
+	if batch.PhysicalUnit != source.PhysicalUnit || source.PlanDigest != batch.PlanDigest ||
+		source.CandidateExactSetDigest != batch.ExactSetDigest || len(batch.OrderedTargetIDs) != 1 {
+		return false, nil
+	}
+	row, found, err := loadReviewSettlementV1(ctx, s.db, runtime.Header.PlanID, source.ParentInvocationID, batch)
+	if err != nil || !found {
+		return false, err
+	}
+	in := row.Settlement
+	return in.SourcePhysicalInvocationID == source.PhysicalInvocationID && in.SourcePhysicalResultDigest == source.ResultDigest &&
+		in.Classification == k12.RecognitionLayoutBatchClassifiedV2 && len(in.Candidates) == 1 &&
+		in.Candidates[0].Classification == k12.RecognitionLayoutCandidateInvalidV2, nil
+}
+
+// classified 只说明已逐项归类。和终稿一样，复核的每个成员都必须已解决。
+func (s *Store) reviewResolvedForReuse(ctx context.Context, prior, current k12.RecognitionLayoutPlanRuntimeV2, child, source k12.ModelPhysicalInvocation) (bool, error) {
+	if !sameReviewInputsForRecovery(prior, current, child) {
+		return false, nil
+	}
+	for _, batch := range prior.ReviewBatches {
+		if batch.PhysicalUnit != source.PhysicalUnit {
+			continue
+		}
+		stored, exists, err := loadReviewSettlementV1(ctx, s.db, prior.Header.PlanID, source.ParentInvocationID, batch)
+		if err != nil {
+			return false, err
+		}
+		if !exists || stored.Settlement.SourcePhysicalInvocationID != source.PhysicalInvocationID || stored.Settlement.SourcePhysicalResultDigest != source.ResultDigest {
+			return false, ErrModelPhysicalInvocationConflict
+		}
+		return len(stored.Result.UnresolvedCandidateIDs) == 0, nil
+	}
+	return false, ErrModelPhysicalInvocationConflict
+}
+
+// 仅对已明确失败、未结算的单图裁决按原协议再解析。保留已结算的负面观察及未决调用。
+func (s *Store) adjudicationUsableForReuse(ctx context.Context, prior k12.ModelInvocation, runtime k12.RecognitionLayoutPlanRuntimeV2, source k12.ModelPhysicalInvocation) (bool, error) {
+	plan := runtime.AuthorizedPlan
+	if prior.Status != k12.ModelInvocationFailed || prior.FailureKind != "recognize_failed" ||
+		!k12.RecognitionFinalAnswerExecutionPolicy(runtime.Header.ExecutionPolicy) || plan == nil ||
+		!plan.ScopeInput.DiagramSolveRequested() || len(plan.Targets) != 1 || plan.Targets[0].AdjudicationRegion == nil ||
+		!k12.ExplicitDiagramGoalForTarget(plan.ScopeInput.MessageIntent, plan.Targets[0].SourceNumberPath) {
+		return true, nil
+	}
+	var settled bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM k12_recognition_layout_adjudication_settlements WHERE source_physical_invocation_id=?)", source.PhysicalInvocationID).Scan(&settled)
+	if err != nil || settled {
+		return settled, err
+	}
+	raw, err := s.LoadSucceededModelPhysicalInvocationResultContent(ctx, prior.AgentName, source.PhysicalInvocationID, source.ResultDigest)
+	if err != nil {
+		return false, err
+	}
+	payload, err := k12.RecognitionLayoutAdjudicationSourceResponseV1(raw, *plan, plan.Targets[0])
+	if err == nil {
+		_, err = k12.ParseRecognitionFinalAnswerResponseV1(payload, *plan.Targets[0].AdjudicationRegion)
+	}
+	if errors.Is(err, k12.ErrRecognitionProtocolInvalid) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // ReuseSucceededRecognitionPhysicalInvocation 在同任务可恢复失败后复用成功清单、主批次、已授权复核或独立裁决。
 // 读取不可变输入证明后，事务内再次确认当前所有权及成功载荷；不进入模型发送边界。
 func (s *Store) ReuseSucceededRecognitionPhysicalInvocation(
@@ -234,6 +306,12 @@ func (s *Store) ReuseSucceededRecognitionPhysicalInvocation(
 				source.PhysicalInvocationID, source.ResultDigest).Scan(&classified); queryErr != nil {
 				return current, false, queryErr
 			}
+			if classified && isReview {
+				classified, err = s.reviewResolvedForReuse(ctx, priorPlan, currentPlan, current, source)
+				if err != nil {
+					return current, false, err
+				}
+			}
 			if !classified {
 				// 只为确定的末项单括号缺失复用原字节，新 attempt 仍须完成全部解析与结算。
 				var content string
@@ -290,6 +368,13 @@ func (s *Store) ReuseSucceededRecognitionPhysicalInvocation(
 			if isAdjudication {
 				if err := validateRecognitionAdjudicationReuse(ctx, s.db, parent, current, prior, source); err != nil {
 					return current, false, err
+				}
+				usable, err := s.adjudicationUsableForReuse(ctx, prior, priorPlan, source)
+				if err != nil {
+					return current, false, err
+				}
+				if !usable {
+					continue
 				}
 			}
 			if isRepair {

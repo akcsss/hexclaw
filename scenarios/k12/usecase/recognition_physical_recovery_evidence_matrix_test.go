@@ -3,6 +3,7 @@ package usecase
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,52 @@ func TestRecognitionReviewGatewayRecoveryRequiresSettledV2Receipts(t *testing.T)
 	}
 	if !settledRecognitionReviewGatewayFailure([]k12.ModelPhysicalInvocation{whole, failed}, "parent") {
 		t.Fatal("definitive review failure with its successful initial read was rejected")
+	}
+}
+
+func TestOnlyAnEmptySingleDiagramReviewIsEligibleForOneReread(t *testing.T) {
+	const raw = `{"items":[{"target_id":"t1","kind":"question","recognition":{"question":"","subject":"数学","answer_state":"blank","student_answer":"","recognition_confidence":0.98,"ocr_signals":[],"answer_bbox":null}}]}`
+	if !emptyPrintedDiagramReview(raw) {
+		t.Fatal("lost confirmed empty printed observation")
+	}
+	for _, bad := range []string{
+		strings.Replace(raw, `"question":""`, `"question":"6"`, 1),
+		strings.Replace(raw, `"question":""`, `"question":null`, 1),
+		strings.Replace(raw, `"t1"`, `"t2"`, 1),
+		strings.Replace(raw, `"blank"`, `"unclear"`, 1),
+		strings.Replace(raw, `"student_answer":""`, `"student_answer":"3"`, 1),
+		raw[:len(raw)-1],
+	} {
+		if emptyPrintedDiagramReview(bad) {
+			t.Fatal("invalid retry evidence")
+		}
+	}
+	digest := fmt.Sprintf("sha256:%064x", 1)
+	targets := []k12.RecognitionLayoutTargetV2{{TargetID: "target", SourceNumberPath: []string{"4"}}}
+	plan := k12.RecognitionLayoutPlanV2{ScopeInput: &k12.RecognitionImageScopeInputV1{Version: k12.RecognitionImageScopeVersionV1, Action: "solve", SolveInstructionPolicy: k12.RecognitionCurrentSolveInstruction, SourceComparisonPolicy: k12.RecognitionImageSourceComparisonPolicyV3, MessageIntent: "求阴影部分面积"}, Scope: &k12.RecognitionImageScopeV1{SelectedOrders: []int{1}}, ObservedTargets: targets, Targets: targets}
+	batch := k12.RecognitionLayoutReviewBatchAuthorizationV1{OrderedTargetIDs: []string{"target"}}
+	batch.PhysicalUnit = "layout_review_batch_0001"
+	rt := k12.RecognitionLayoutPlanRuntimeV2{AuthorizedPlan: &plan, ManifestPhysicalInvocationID: "first", ManifestResultDigest: digest, ReviewBatches: []k12.RecognitionLayoutReviewBatchAuthorizationV1{batch}}
+	rt.Header.ParentInvocationID = "parent"
+	first := k12.ModelPhysicalInvocation{PhysicalUnit: k12.RecognitionPhysicalUnitWholePage, PhysicalInvocationID: "first", ParentInvocationID: "parent", Status: k12.ModelInvocationSucceeded, ResultDigest: digest, RecognitionPlanVersion: k12.RecognitionPlanVersionV2}
+	second := first
+	second.PhysicalUnit, second.PhysicalInvocationID = batch.PhysicalUnit, "second"
+	if got, ok := emptyDiagramReviewSource(rt, []k12.ModelPhysicalInvocation{first, second}); !ok || got.PhysicalInvocationID != "second" {
+		t.Fatal("expected exactly the original review")
+	}
+	for _, invalid := range []k12.ModelPhysicalInvocation{first, second} {
+		invalid.Status = k12.ModelInvocationOutcomeUnknown
+		if _, ok := emptyDiagramReviewSource(rt, []k12.ModelPhysicalInvocation{first, invalid}); ok {
+			t.Fatal("unknown review was retried")
+		}
+		invalid.Status = k12.ModelInvocationSent
+		if _, ok := emptyDiagramReviewSource(rt, []k12.ModelPhysicalInvocation{first, second, invalid}); ok {
+			t.Fatal("outstanding physical request was ignored")
+		}
+	}
+	plan.ScopeInput.MessageIntent = "求第5题面积"
+	if _, ok := emptyDiagramReviewSource(rt, []k12.ModelPhysicalInvocation{first, second}); ok {
+		t.Fatal("wrong target accepted")
 	}
 }
 

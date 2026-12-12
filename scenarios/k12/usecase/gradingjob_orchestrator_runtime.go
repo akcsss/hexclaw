@@ -1148,8 +1148,8 @@ func (o *GradingOrchestrator) RecoverGradingJobs(ctx context.Context, agents []s
 						slog.Warn("K12 recovery could not verify recognition retry history", "job", jobID, "err", readErr)
 						continue
 					}
-					if first.FailureKind == recognitionReviewGatewayRetry {
-						continue // 网关自动补试已用过，重启仍等待显式重试。
+					if recognitionReviewRetryKind(first.FailureKind) {
+						continue // 复核自动补试已用过，重启仍等待显式重试。
 					}
 				}
 				l := o.jobLock(jobID)

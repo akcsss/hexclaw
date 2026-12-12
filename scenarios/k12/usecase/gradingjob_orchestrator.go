@@ -577,7 +577,7 @@ func (o *GradingOrchestrator) runLoop(ctx context.Context, run *gradingRun, jobI
 		// DD-018: every model boundary receives the immutable route stored on
 		// this Job. Mutable global defaults are only consulted for new Jobs.
 		ctx = k12.WithGradingModelSnapshot(ctx, v.Fields.ModelSnapshot)
-		if next, handled, retryErr := o.resumeRecognitionReviewAfterGatewayFailure(ctx, run, v); handled || retryErr != nil {
+		if next, handled, retryErr := o.resumeSettledRecognitionReview(ctx, run, v); handled || retryErr != nil {
 			if retryErr != nil {
 				return next, retryErr
 			}
@@ -1410,8 +1410,8 @@ func (o *GradingOrchestrator) runRecognize(ctx context.Context, run *gradingRun,
 			}
 			return v, err
 		}
-		if status, ok := definitiveProviderResponseStatus(err); ok && recognitionReviewGatewayStatus(status) {
-			if next, retry, retryErr := o.resumeRecognitionReviewAfterGatewayFailure(ctx, run, job); retry || retryErr != nil {
+		if status, ok := definitiveProviderResponseStatus(err); protocolInvalid || (ok && recognitionReviewGatewayStatus(status)) {
+			if next, retry, retryErr := o.resumeSettledRecognitionReview(ctx, run, job); retry || retryErr != nil {
 				return next, retryErr
 			}
 		}

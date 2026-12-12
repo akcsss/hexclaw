@@ -163,6 +163,115 @@ func (f initialReadFixtureV1) prepareReview(t *testing.T, auth k12.RecognitionLa
 	return stored
 }
 
+func TestInvalidReviewRequiresSettledPhysicalReceipt(t *testing.T) {
+	f := newInitialReadFixtureV1(t, true, false, true)
+	defer f.db.Close()
+	ctx, agent := t.Context(), f.parent.AgentName
+	auth := f.review(t, f.settle(t))
+	source := f.prepareReview(t, auth)
+	source, err := f.store.MarkModelPhysicalInvocationSucceededWithContent(ctx, agent, source.PhysicalInvocationID, `{"items":[{"target_id":"t1","kind":"question","recognition":{"question":""}}]}`, "review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := f.store.LoadRecognitionLayoutPlanRuntimeV2(ctx, agent, f.parent.InvocationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.store.SettledInvalidReviewMember(ctx, rt, source); err != nil || ok {
+		t.Fatal("an unsettled response authorized another call")
+	}
+	in := k12.RecognitionLayoutReviewBatchSettlementV1{PlanDigest: f.plan.AuthorizedPlanDigest, AuthorizationID: auth.AuthorizationID, AuthorizationDigest: auth.AuthorizationDigest, SourcePhysicalInvocationID: source.PhysicalInvocationID, SourcePhysicalUnit: source.PhysicalUnit, SourcePhysicalResultDigest: source.ResultDigest, Classification: k12.RecognitionLayoutBatchClassifiedV2, Candidates: []k12.RecognitionLayoutCandidateSettlementV2{{CandidateID: auth.OrderedTargetIDs[0], Classification: k12.RecognitionLayoutCandidateInvalidV2}}}
+	if _, _, err = f.store.SettleRecognitionLayoutReviewBatchV1(ctx, agent, f.parent.InvocationID, in); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.store.SettledInvalidReviewMember(ctx, rt, source); err != nil || !ok {
+		t.Fatalf("lost settled member: %v", err)
+	}
+	source.ResultDigest = recognitionLayoutRuntimeTestDigest("different")
+	if ok, err := f.store.SettledInvalidReviewMember(ctx, rt, source); err != nil || ok {
+		t.Fatal("unrelated response authorized another call")
+	}
+}
+
+func TestReviewReuseRequiresEveryMemberResolved(t *testing.T) {
+	for _, invalid := range []bool{true, false} {
+		f := newInitialReadFixtureV1(t, true)
+		defer f.db.Close()
+		ctx, agent := t.Context(), f.parent.AgentName
+		auth := f.review(t, f.settle(t))
+		old := f.prepareReview(t, auth)
+		raw := `{"items":[{"target_id":"t1","kind":"question","recognition":{"question":"每朵花用3/8张纸","subject":"数学","answer_state":"present","student_answer":"3/4张纸","recognition_confidence":0.98,"ocr_signals":[],"answer_bbox":null}},{"target_id":"t2","kind":"question","recognition":{"question":"每朵花用3/8张纸","subject":"数学","answer_state":"present","student_answer":"3张纸","recognition_confidence":0.98,"ocr_signals":[],"answer_bbox":null}}]}`
+		if invalid {
+			raw = string(bytes.Replace([]byte(raw), []byte("每朵花用3/8张纸"), nil, 1))
+		}
+		old, err := f.store.MarkModelPhysicalInvocationSucceededWithContent(ctx, agent, old.PhysicalInvocationID, raw, "review")
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := k12.RecognitionLayoutReviewBatchSettlementV1{PlanDigest: f.plan.AuthorizedPlanDigest, AuthorizationID: auth.AuthorizationID, AuthorizationDigest: auth.AuthorizationDigest, SourcePhysicalInvocationID: old.PhysicalInvocationID, SourcePhysicalUnit: old.PhysicalUnit, SourcePhysicalResultDigest: old.ResultDigest, Classification: k12.RecognitionLayoutBatchClassifiedV2}
+		for i, candidate := range f.input.Candidates {
+			member := k12.RecognitionLayoutCandidateSettlementV2{CandidateID: candidate.CandidateID, Classification: k12.RecognitionLayoutCandidateValidV2, ResultKind: candidate.ResultKind, ResultJSON: candidate.ResultJSON}
+			if invalid && i == 0 {
+				member = k12.RecognitionLayoutCandidateSettlementV2{CandidateID: candidate.CandidateID, Classification: k12.RecognitionLayoutCandidateInvalidV2}
+			}
+			in.Candidates = append(in.Candidates, member)
+		}
+		res, _, err := f.store.SettleRecognitionLayoutReviewBatchV1(ctx, agent, f.parent.InvocationID, in)
+		if err != nil || (len(res.UnresolvedCandidateIDs) > 0) != invalid {
+			t.Fatalf("settlement %v %v", res, err)
+		}
+		runtime, err := f.store.LoadRecognitionLayoutPlanRuntimeV2(ctx, agent, f.parent.InvocationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.store.MarkModelInvocationFailed(ctx, agent, f.parent.InvocationID, "recognize_failed"); err != nil {
+			t.Fatal(err)
+		}
+		parent := unpreparedPhysicalInvocationParent(f.parent.JobID)
+		parent.InvocationID, parent.Attempt = "next-attempt", 2
+		h := runtime.Header
+		h.ParentInvocationID, h.PlanID = parent.InvocationID, "next-plan"
+		whole := newPhysicalInvocation(parent, "next-whole", k12.RecognitionPhysicalUnitWholePage)
+		whole.RecognitionPlanVersion = k12.RecognitionPlanVersionV2
+		whole.PlanDigest, err = k12.RecognitionLayoutPlanHeaderDigestV2(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, whole, _, err = f.store.PrepareRecognizingInvocationWithInitialLayoutPlanV2(ctx, parent, whole, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		whole, reused, err := f.store.ReuseSucceededRecognitionPhysicalInvocation(ctx, agent, whole.PhysicalInvocationID)
+		if err != nil || !reused || whole.ReusedFromPhysicalInvocationID != f.plan.ManifestInvocationID {
+			t.Fatalf("whole-page receipt not preserved: %v", err)
+		}
+		targets := make([]k12.RecognitionLayoutManifestTargetV2, len(f.input.Candidates))
+		for i, candidate := range f.input.Candidates {
+			if err := json.Unmarshal(candidate.FirstReadJSON, &targets[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.parent = parent
+		f.plan, err = k12.BuildRecognitionLayoutPlanV2(k12.RecognitionLayoutPlanInputV2{InitialReadMode: h.InitialReadMode, EnableSourceAdjudication: true, RecognitionFormat: k12.RecognitionLayoutCompactV4, PagePNG: f.page, Manifest: k12.RecognitionLayoutManifestSuccessV2{InvocationID: whole.PhysicalInvocationID, ResultDigest: whole.ResultDigest}, Targets: targets})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.input.SourcePhysicalInvocationID = whole.PhysicalInvocationID
+		f.input.PlanDigest = f.plan.AuthorizedPlanDigest
+		next := f.review(t, f.settle(t))
+		fresh := newPhysicalInvocation(parent, "next-review", next.PhysicalUnit)
+		fresh.RecognitionPlanVersion, fresh.PlanDigest, fresh.CandidateExactSetDigest = k12.RecognitionPlanVersionV2, f.plan.AuthorizedPlanDigest, next.ExactSetDigest
+		fresh, _, err = f.store.PrepareModelPhysicalInvocation(ctx, fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, reused, err := f.store.ReuseSucceededRecognitionPhysicalInvocation(ctx, agent, fresh.PhysicalInvocationID)
+		if err != nil || reused == invalid || invalid && got.Status != k12.ModelInvocationPrepared || !invalid && got.ReusedFromPhysicalInvocationID != old.PhysicalInvocationID {
+			t.Fatalf("invalid=%v reused=%v status=%s err=%v", invalid, reused, got.Status, err)
+		}
+	}
+}
+
 func TestRecognitionInitialReadV1AtomicReplayAndReview(t *testing.T) {
 	ctx := context.Background()
 	t.Run("atomic_coverage_and_raw_binding", func(t *testing.T) {

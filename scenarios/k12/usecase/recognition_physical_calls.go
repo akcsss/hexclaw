@@ -295,7 +295,7 @@ func (e *durableRecognitionPhysicalCallExecutor) ExecuteRecognitionPhysicalCall(
 		}
 		if call.Unit == k12.RecognitionPhysicalUnitWholePage && e.parent.Attempt == 2 {
 			prior, priorErr := e.o.deps.Records.GetModelInvocationByAttempt(ctx, invocation.AgentName, invocation.JobID, invocation.Stage, 1)
-			if (priorErr != nil && !errors.Is(priorErr, records.ErrNotFound)) || prior.FailureKind == recognitionReviewGatewayRetry {
+			if (priorErr != nil && !errors.Is(priorErr, records.ErrNotFound)) || recognitionReviewRetryKind(prior.FailureKind) {
 				closeCtx, cancelClose := gradingDurableCommitContext(ctx)
 				_, ledgerErr := e.o.deps.Records.MarkModelPhysicalInvocationNotSent(closeCtx, invocation.AgentName, invocation.PhysicalInvocationID)
 				cancelClose()
@@ -2282,6 +2282,71 @@ func recognitionPhysicalFailureRetryable(failureKind string) bool {
 }
 
 const recognitionReviewGatewayRetry = "recognition_review_gateway_retry"
+const recognitionReviewEmptyRetry = "recognition_review_empty_diagram_retry"
+
+func recognitionReviewRetryKind(kind string) bool {
+	return kind == recognitionReviewGatewayRetry || kind == recognitionReviewEmptyRetry
+}
+
+// 仅补已收到的空转写。单个目标、原始首读和独立复核必须一一对应。
+func emptyDiagramReviewSource(runtime k12.RecognitionLayoutPlanRuntimeV2, calls []k12.ModelPhysicalInvocation) (k12.ModelPhysicalInvocation, bool) {
+	var review k12.ModelPhysicalInvocation
+	p := runtime.AuthorizedPlan
+	if p == nil || !p.ScopeInput.DiagramSolveRequested() || p.Scope == nil || len(p.Scope.Excluded) != 0 ||
+		len(p.Targets) != 1 || len(p.ObservedTargets) != 1 || len(runtime.ReviewBatches) != 1 ||
+		!k12.ExplicitDiagramGoalForTarget(p.ScopeInput.MessageIntent, p.Targets[0].SourceNumberPath) {
+		return review, false
+	}
+	batch := runtime.ReviewBatches[0]
+	if len(batch.OrderedTargetIDs) != 1 || batch.OrderedTargetIDs[0] != p.Targets[0].TargetID {
+		return review, false
+	}
+	whole := false
+	for _, call := range calls {
+		if call.ParentInvocationID != runtime.Header.ParentInvocationID || call.RecognitionPlanVersion != k12.RecognitionPlanVersionV2 ||
+			call.Status != k12.ModelInvocationSucceeded || call.ReusedFromPhysicalInvocationID != "" || !validModelInvocationDigest(call.ResultDigest) {
+			return review, false
+		}
+		switch call.PhysicalUnit {
+		case k12.RecognitionPhysicalUnitWholePage:
+			if whole || call.PhysicalInvocationID != runtime.ManifestPhysicalInvocationID || call.ResultDigest != runtime.ManifestResultDigest {
+				return review, false
+			}
+			whole = true
+		case batch.PhysicalUnit:
+			if review.PhysicalInvocationID != "" {
+				return review, false
+			}
+			review = call
+		default:
+			return review, false
+		}
+	}
+	return review, whole && review.PhysicalInvocationID != ""
+}
+
+func emptyPrintedDiagramReview(raw string) bool {
+	var envelope struct {
+		Items []struct {
+			ID          string `json:"target_id"`
+			Kind        string
+			Recognition struct {
+				Question *string
+				Subject  string
+				State    string          `json:"answer_state"`
+				Answer   *string         `json:"student_answer"`
+				Box      json.RawMessage `json:"answer_bbox"`
+			}
+		}
+	}
+	if json.Unmarshal([]byte(raw), &envelope) != nil || len(envelope.Items) != 1 {
+		return false
+	}
+	item := envelope.Items[0]
+	r := item.Recognition
+	return item.ID == "t1" && item.Kind == "question" && r.Subject == "数学" && r.State == "blank" &&
+		r.Question != nil && strings.TrimSpace(*r.Question) == "" && r.Answer != nil && strings.TrimSpace(*r.Answer) == "" && string(r.Box) == "null"
+}
 
 func recognitionReviewGatewayStatus(status int) bool {
 	return status == 502 || status == 503 || status == 504
@@ -2318,9 +2383,9 @@ func settledRecognitionReviewGatewayFailure(children []k12.ModelPhysicalInvocati
 	return whole && failed
 }
 
-// 第一次复核发生明确网关失败时，保留任务及原截止，按持久计数接续一次。
+// 第一次复核发生明确网关失败或已结算的空图形转写时，保留任务及原截止，按持久计数接续一次。
 // 运行中和崩溃恢复都使用同一证据，因此父调用结算与任务 CAS 之间中断也可安全接续。
-func (o *GradingOrchestrator) resumeRecognitionReviewAfterGatewayFailure(ctx context.Context, run *gradingRun, job GradingJobView) (GradingJobView, bool, error) {
+func (o *GradingOrchestrator) resumeSettledRecognitionReview(ctx context.Context, run *gradingRun, job GradingJobView) (GradingJobView, bool, error) {
 	if ctx.Err() != nil || job.Record.Status != k12.GradingStageRecognizing ||
 		job.Fields.SourceKind != "image_task" || job.Fields.AttemptCount != 0 ||
 		job.Fields.BudgetSnapshot.RecognitionPlanVersion != k12.RecognitionPlanVersionV2 || run.req.InitialReadMode != k12.RecognitionLayoutManifestWithContentV1 {
@@ -2331,21 +2396,42 @@ func (o *GradingOrchestrator) resumeRecognitionReviewAfterGatewayFailure(ctx con
 		return job, false, nil
 	}
 	if err != nil || (parent.Status != k12.ModelInvocationSent &&
-		(parent.Status != k12.ModelInvocationFailed || parent.FailureKind != recognitionReviewGatewayRetry)) {
+		(parent.Status != k12.ModelInvocationFailed || !recognitionReviewRetryKind(parent.FailureKind))) {
 		return job, false, err
 	}
 	children, err := o.deps.Records.ListModelPhysicalInvocations(ctx, parent.AgentName, parent.JobID)
-	if err != nil || !settledRecognitionReviewGatewayFailure(children, parent.InvocationID) {
+	if err != nil || len(children) == 0 {
 		return job, false, err
 	}
 	plan, err := o.deps.Records.LoadRecognitionLayoutPlanRuntimeV2(ctx, parent.AgentName, parent.InvocationID)
 	if err != nil || plan.AuthorizedPlan == nil {
 		return job, false, err
 	}
+	kind := recognitionReviewGatewayRetry
+	if !settledRecognitionReviewGatewayFailure(children, parent.InvocationID) {
+		review, ok := emptyDiagramReviewSource(plan, children)
+		if !ok {
+			return job, false, nil
+		}
+		invalid, err := o.deps.Records.SettledInvalidReviewMember(ctx, plan, review)
+		if err != nil || !invalid {
+			return job, false, err
+		}
+		raw, err := o.deps.Records.LoadSucceededModelPhysicalInvocationResultContent(ctx, parent.AgentName, review.PhysicalInvocationID, review.ResultDigest)
+		if err != nil || !emptyPrintedDiagramReview(raw) {
+			return job, false, err
+		}
+		kind = recognitionReviewEmptyRetry
+		// 批次分档从第一次首读起算，不能用第二次父调用另开一整段预算。
+		job.Fields.Deadline = min(job.Fields.Deadline, plan.StageDeadlineAtUnixMillis/1000)
+	}
+	if parent.Status == k12.ModelInvocationFailed && parent.FailureKind != kind {
+		return job, false, nil
+	}
 	now := o.deps.now()
 	expired := job.Fields.Deadline <= now || parentAutomaticDeadlineExceeded(job.Fields, now)
 	if parent.Status == k12.ModelInvocationSent {
-		if _, closeErr := o.deps.Records.MarkModelInvocationFailed(ctx, parent.AgentName, parent.InvocationID, recognitionReviewGatewayRetry); closeErr != nil {
+		if _, closeErr := o.deps.Records.MarkModelInvocationFailed(ctx, parent.AgentName, parent.InvocationID, kind); closeErr != nil {
 			return job, false, closeErr
 		}
 	}
