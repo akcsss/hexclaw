@@ -96,6 +96,57 @@ func TestRecognitionScopeOptionalGapsSurvivePlanRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSingleDiagramReviewKeepsDimensionOutsideTightBox(t *testing.T) {
+	canvas := image.NewRGBA(image.Rect(0, 0, 958, 434))
+	canvas.Set(313, 284, color.Black)
+	var page bytes.Buffer
+	if err := png.Encode(&page, canvas); err != nil {
+		t.Fatal(err)
+	}
+	box := SourcePixelRegion{X: 160, Y: 20, Width: 280, Height: 220}
+	for _, tc := range []struct {
+		source, instruction string
+		whole               bool
+	}{
+		{"explicit", "求阴影部分面积", true},
+		{"inferred", "求阴影部分面积", true},
+		{"explicit", "求第5题阴影部分面积", false},
+		{"explicit", "求图①阴影部分面积", false},
+		{"explicit", "只解第4题", false},
+	} {
+		in := RecognitionLayoutPlanInputV2{PagePNG: page.Bytes(), Manifest: RecognitionLayoutManifestSuccessV2{InvocationID: "original", ResultDigest: "sha256:" + strings.Repeat("a", 64)},
+			Targets:           []RecognitionLayoutManifestTargetV2{{ManifestRef: "manifest_0001", ManifestOrder: 1, SourceNumberPath: []string{"4"}, DisplayLabel: "4.", Region: box}},
+			RecognitionFormat: RecognitionLayoutCompactV4, InitialReadMode: RecognitionLayoutManifestWithContentV1, EnableSourceAdjudication: true,
+			ScopeInput: &RecognitionImageScopeInputV1{Version: RecognitionImageScopeVersionV1, Action: "solve", MessageIntent: tc.instruction, SolveInstructionPolicy: RecognitionCurrentSolveInstruction, SourceReviewPolicy: RecognitionImageSourceUprightReviewPolicyV3, SourceComparisonPolicy: RecognitionImageSourceComparisonPolicyV3, IncludeSharedReviewRegions: true, SharedReviewPolicy: RecognitionSharedReviewWholeGroup},
+			Scope:      &RecognitionImageScopeV1{Version: RecognitionImageScopeVersionV1, Source: tc.source, SelectedOrders: []int{1}, Basis: "one printed problem"}}
+		plan, err := BuildRecognitionLayoutPlanV2(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := plan.Targets[0]
+		all := SourcePixelRegion{Width: 958, Height: 434}
+		if (target.Region == all) != tc.whole || target.OriginalRegion == nil || *target.OriginalRegion != box || ValidateRecognitionLayoutPlanV2(plan) != nil {
+			t.Errorf("%s %s: review=%v original=%v", tc.source, tc.instruction, target.Region, target.OriginalRegion)
+		}
+		if tc.whole {
+			if target.ReviewFocusRegion != nil || target.AdjudicationRegion == nil || *target.AdjudicationRegion != all {
+				t.Fatal("a smaller crop would reach the solver or adjudicator")
+			}
+			raw, err := BuildRecognitionLayoutReviewBatchImageV1(page.Bytes(), plan, []string{target.TargetID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			im, err := png.Decode(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, alpha := im.At(313, 284).RGBA(); alpha == 0 {
+				t.Error("bottom dimension lost in actual review crop")
+			}
+		}
+	}
+}
+
 func TestSharedGroupKeepsPageEdgesOnlyForCompleteShortPage(t *testing.T) {
 	for _, tc := range []struct {
 		name, policy   string

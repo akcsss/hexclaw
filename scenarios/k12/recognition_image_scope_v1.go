@@ -297,6 +297,14 @@ func ExplicitDiagramGoalForTarget(message string, numberPath []string) bool {
 	return true
 }
 
+// 单题附言只指定所求时，不能把明确的解题动作误当成裁剪边界。
+func (input *RecognitionImageScopeInputV1) DiagramSolveRequested() bool {
+	return input != nil && input.Version == RecognitionImageScopeVersionV1 && input.Action == "solve" &&
+		input.SolveInstructionPolicy == RecognitionCurrentSolveInstruction &&
+		input.SourceComparisonPolicy == RecognitionImageSourceComparisonPolicyV3 &&
+		ExplicitDiagramGoal(input.MessageIntent)
+}
+
 func singleCurrentDiagram(envelope map[string]json.RawMessage, input *RecognitionImageScopeInputV1, scope RecognitionImageScopeV1) bool {
 	if input == nil || input.Version != RecognitionImageScopeVersionV1 || input.Action != "solve" ||
 		input.SourceComparisonPolicy != RecognitionImageSourceComparisonPolicyV3 || input.SolveInstructionPolicy != RecognitionCurrentSolveInstruction ||

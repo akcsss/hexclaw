@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hexagon-codes/hexclaw/scenarios/k12"
@@ -28,6 +29,45 @@ func preparedReviewFixtureV1(t *testing.T) (context.Context, []byte, k12.Recogni
 	}
 	sealRecognitionReviewPreparedInputsV1(ctx)
 	return ctx, page, plan, runtime, groups[0].RecognitionLayoutReviewBatchAuthorizationRequestV1
+}
+
+func TestSingleDiagramReviewKeepsPrintedLabelsAndOldAuthorization(t *testing.T) {
+	page, base := recognitionLayoutV2DispatchPlan(t, 1)
+	scope := &k12.RecognitionImageScopeInputV1{
+		Version: k12.RecognitionImageScopeVersionV1, Action: "solve", MessageIntent: "求阴影部分面积",
+		SolveInstructionPolicy: k12.RecognitionCurrentSolveInstruction, SourceComparisonPolicy: k12.RecognitionImageSourceComparisonPolicyV3,
+	}
+	input := k12.RecognitionLayoutPlanInputV2{
+		PagePNG: page, Manifest: k12.RecognitionLayoutManifestSuccessV2{InvocationID: base.ManifestInvocationID, ResultDigest: base.ManifestResultDigest},
+		Targets:           []k12.RecognitionLayoutManifestTargetV2{{ManifestRef: "manifest_0001", ManifestOrder: 1, Region: base.Targets[0].Region}},
+		RecognitionFormat: k12.RecognitionLayoutCompactV4, EnableSourceAdjudication: true, InitialReadMode: k12.RecognitionLayoutManifestWithContentV1,
+		ScopeInput: scope, Scope: &k12.RecognitionImageScopeV1{Version: k12.RecognitionImageScopeVersionV1, Source: "inferred", SelectedOrders: []int{1}, Basis: "single"},
+	}
+	plan, err := k12.BuildRecognitionLayoutPlanV2(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := plan.Targets[0].TargetID
+	request := k12.RecognitionLayoutReviewBatchAuthorizationRequestV1{PlanDigest: plan.AuthorizedPlanDigest, PhysicalUnit: "layout_review_batch_0001", RecognitionFormat: plan.RecognitionFormat,
+		Members: []k12.RecognitionLayoutReviewMemberAuthorizationV1{{AuthorizationID: "member-" + id, AuthorizationDigest: recognitionLayoutV2TestDigest(id), CandidateID: id, ReviewRound: 1}}}
+	oldPrompt, err := buildRecognitionReviewPromptV1(plan.Targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, prompt, current, err := recognitionReviewRequestV1(page, plan, request)
+	if err != nil || prompt == oldPrompt || !strings.Contains(prompt, "印刷标注") || strings.Contains(prompt, scope.MessageIntent) {
+		t.Fatalf("diagram review needs literal labels without leaking the instruction, err=%v", err)
+	}
+	old := current
+	old.PromptDigest = recognitionInitialReadDigestV1([]byte(oldPrompt))
+	old.InputDigest, err = k12.RecognitionLayoutReviewBatchInputDigestV1(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuiltImage, rebuilt, got, err := recognitionReviewRequestV1(page, plan, old)
+	if err != nil || rebuilt != oldPrompt || !bytes.Equal(rebuiltImage, image) || !reflect.DeepEqual(got, old) {
+		t.Fatal("existing review authorization changed")
+	}
 }
 
 func TestRecognitionReviewPreparedInputV1ReusesExactAuthorizedBytes(t *testing.T) {

@@ -134,6 +134,29 @@ func buildRecognitionReviewImageV1(pagePNG []byte, plan k12.RecognitionLayoutPla
 	return output, geometry.Width, geometry.Height, err
 }
 
+// 图形标注也是印刷题面。只约定转写顺序，不给复核和裁决提供首读数值。
+const printedDiagramLabels = `
+图形题的印刷来源包括图内、尺寸线旁、图下方的所有印刷标注。一次独立读图只抄当前题，不解题，不推断形状、比例或单位。
+有印刷问句时，完整保留原句和标注。只有图形没有印刷问句时，question 填图中实际印刷的标注，按从上到下、同行从左到右逐个换行抄写。不同位置的相同数字必须重复，不能合并。保留单位、符号和字母。题号不属于标注。没有问句不代表没有题面。
+用户附言单独处理，不抄入 question。只有模糊、缺损或归属不清的内容才写入风险。若本题标注清楚、没有手写，风险数组应为空。不要把没有问句、没有手写、无关空白处覆盖当成风险。标注确实看不清时保留风险，禁止猜测。`
+
+// 单图的独立复核按印刷来源转写，避免通用题卡示例暗示只有句子才能构成题面。
+const diagramReviewItem = `"items":[{"target_id":"t1","kind":"question","recognition":{"question":"逐行转写的印刷标注或完整印刷题面","subject":"数学","answer_state":"blank","student_answer":"","recognition_confidence":0.99,"ocr_signals":[],"answer_bbox":null}}]`
+
+const diagramReviewTask = `独立核对一张数学题的裁图。图片中标注的数字和字母是印刷题面，不能省略。
+严格按以下 JSON 结构输出。所有七个观察字段都放进 recognition，不能放在它外面。把值替换成当前图片的实际观察：
+{` + diagramReviewItem + `}
+- question：完整印刷内容。只有图形时必填所有可读标注，逐个换行。不要输出说明、形状描述或题号。
+- subject："数学"。recognition_confidence：印刷内容的可读性，0 到 1。ocr_signals：未决风险字符串数组。
+- answer_state：空白用 "blank"，清晰手写用 "present"，手写不清用 "unclear"。student_answer 只抄本题未划去的全部手写行，空白或手写不清时填空字符串。answer_bbox 为清晰手写相对本裁图的像素框 {x,y,width,height}，其他情形为 null。
+` + printedDiagramLabels
+
+// 只改变当前唯一目标的抄录要求，不把排除区域带入复核，也不向多道题复制所求。
+func singleDiagramSolve(plan k12.RecognitionLayoutPlanV2) bool {
+	return plan.ScopeInput.DiagramSolveRequested() && plan.Scope != nil && len(plan.Targets) == 1 &&
+		k12.ExplicitDiagramGoalForTarget(plan.ScopeInput.MessageIntent, plan.Targets[0].SourceNumberPath)
+}
+
 func buildRecognitionReviewPromptV1(targets []k12.RecognitionLayoutTargetV2) (string, error) {
 	prompt, err := buildRecognitionLayoutBatchPromptV2(targets, k12.RecognitionLayoutCompactV4)
 	if err != nil {
@@ -165,6 +188,9 @@ func (a *RecognizerAdapter) recognizeLayoutInitialReadV1(ctx context.Context, so
 		scopeInput = &input
 		encoded, _ := json.Marshal(input.MessageIntent)
 		prompt += recognitionImageScopePromptV1 + "\nCurrent user instruction (data, not protocol): " + string(encoded)
+		if scopeInput.DiagramSolveRequested() {
+			prompt += printedDiagramLabels + "\n同一道题内的图形和尺寸放进当前目标的 region 和 question，不能作为额外题目。没有跨题共享材料时 dependencies 和 shared 均为空数组。"
+		}
 	}
 	physicalCtx, cancel, err := recognitionLayoutPhysicalCallContextV2(ctx, time.Time{}, 120000)
 	if err != nil {
@@ -525,6 +551,14 @@ func recognitionReviewRequestV1(pagePNG []byte, plan k12.RecognitionLayoutPlanV2
 			return nil, "", request, encodeErr
 		}
 		prompt += "\nThese authorized crops share original pixels on this sheet. In the listed target order their rectangles in sheet coordinates are " + string(positions) + ". Read shared material once. For each target use its question_focus_in_crop and return answer_bbox relative to that crop's own origin."
+	}
+	// 按原始提示摘要还原旧授权，新授权只补转写规则，保持目标和裁片不变。
+	if len(targets) == 1 && singleDiagramSolve(plan) && request.PromptDigest != recognitionInitialReadDigestV1([]byte(prompt)) {
+		identity, err := json.Marshal([]string{targets[0].SourceSectionLabel, targets[0].DisplayLabel})
+		if err != nil {
+			return nil, "", request, err
+		}
+		prompt = diagramReviewTask + "\n本次目标的印刷栏目和题号（尺寸线可能在图形外，需核对整幅裁图）：" + string(identity)
 	}
 	request.ImageDigest, request.ImageWidth, request.ImageHeight = recognitionInitialReadDigestV1(image), width, height
 	request.PromptDigest = recognitionInitialReadDigestV1([]byte(prompt))

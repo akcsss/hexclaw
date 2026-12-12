@@ -52,6 +52,13 @@ final_answer is null unless the image independently proves one complete, legible
 Do not extract a last number from a transcription, infer a final answer from arithmetic, use an abandoned/intermediate expression, or treat placement alone as proof. A readable intermediate value is not a final answer. Multiple competing final answers, unclear ownership, cancellation of the final conclusion, clipped symbols or unreadable final content require final_answer=null. Uncertainty solely in an earlier working step does not by itself negate independently established final-answer evidence; retain that uncertainty in ocr_signals and active_answer_complete. Do not solve or judge correctness.
 `
 
+func diagramAdjudicationPrompt(target k12.RecognitionLayoutTargetV2) string {
+	return "请独立核对图中目标题号 " + strconv.Quote(target.DisplayLabel) + "，不要解题。" + printedDiagramLabels + `
+提问由用户另行提供，图中可能只有题号和图形。抄全图形上、尺寸线旁、底部的所有印刷标注，按位置逐个换行，重复值也要保留。在 question 中直接写这些内容，不要只填题号，也不要留空。
+question_complete_and_legible 表示该题的图、全部标注和已有印刷条件是否完整可辨。无印刷问句本身不算缺损。若数字、线段、单位等被遮挡、缺失或归属有歧义，仍须填 false 并保留风险。target_ownership_confirmed 表示目标归属已确定，active_answer_complete 表示整份手写作答清晰或确实空白。分别如实判断，不确定的项填 false。student_answer 只抄本题未划去的手写，空白时留空。只输出以下结构，按实际观察替换值：
+{"verification":{"question_complete_and_legible":true,"target_ownership_confirmed":true,"active_answer_complete":true},"final_answer":null,` + diagramReviewItem + "}" + recognitionFinalAnswerPromptV1
+}
+
 func buildRecognitionLayoutAdjudicationPromptForPolicy(target k12.RecognitionLayoutTargetV2, format, policy string) (string, error) {
 	prompt, err := buildRecognitionLayoutAdjudicationPrompt(target, format)
 	if err != nil {
@@ -190,6 +197,11 @@ func (a *RecognizerAdapter) recognizeLayoutAdjudicationV2(ctx context.Context, p
 	if plan.ScopeInput != nil && k12.RecognitionScopedTranscriptionEnabled(plan.ScopeInput.SourceComparisonPolicy) &&
 		initial.question.Subject == "数学" && reread.question.Subject == "数学" {
 		prompt += adjudicatedActiveWorkPrompt
+		if singleDiagramSolve(plan) && k12.RecognitionFinalAnswerExecutionPolicy(runtime.Header.ExecutionPolicy) &&
+			initial.question.AnswerState == usecase.AnswerStateBlank && reread.question.AnswerState == usecase.AnswerStateBlank {
+			// 文字问句由用户另给。仍需独立判断全部印刷条件是否清晰，不能继承任何前次读数。
+			prompt = diagramAdjudicationPrompt(viewTarget)
+		}
 	}
 	physicalCtx, cancel, err := recognitionLayoutPhysicalCallContextV2(ctx, time.UnixMilli(runtime.StageDeadlineAtUnixMillis), runtime.Header.PhysicalCallCapMillis)
 	if err != nil {

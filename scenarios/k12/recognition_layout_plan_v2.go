@@ -311,6 +311,15 @@ func BuildRecognitionLayoutPlanV2(input RecognitionLayoutPlanInputV2) (Recogniti
 			// 复读同样需要完整横拍原页；不能等裁决阶段才补回已经截断的印刷题干。
 			target.Region = SourcePixelRegion{Width: pageBounds.Dx(), Height: pageBounds.Dy()}
 		}
+		if input.InitialReadMode == RecognitionLayoutManifestWithContentV1 && input.ScopeInput.DiagramSolveRequested() &&
+			input.ScopeInput.SharedReviewPolicy == RecognitionSharedReviewWholeGroup && input.ScopeInput.IncludeSharedReviewRegions &&
+			len(input.Targets) == 1 && input.Scope != nil && len(input.Scope.Excluded) == 0 &&
+			slices.Equal(input.Scope.SelectedOrders, []int{1}) && ExplicitDiagramGoalForTarget(input.ScopeInput.MessageIntent, target.SourceNumberPath) &&
+			pageBounds.Dy()+2*recognitionLayoutContactPaddingV2 <= recognitionLayoutCompactHeightV1 {
+			// 单一图形的尺寸线可能伸出主体框。先保留整幅短图，防止求解时又缩回紧框。
+			// 原始定位仍由 OriginalRegion 保留，旧计划按自身已冻结的框恢复。
+			target.Region = SourcePixelRegion{Width: pageBounds.Dx(), Height: pageBounds.Dy()}
+		}
 		focus := target.Region
 		var reviewFocus *SourcePixelRegion
 		contextRegion := recognitionLayoutAdjudicationRegion(focus, pageBounds)
